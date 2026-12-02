@@ -21,8 +21,9 @@ Object choice and placement are repeatable with a seed. The RealSense image is 6
 ## Layout
 
 - `examples/ur5e_eye_in_hand/` — scene builder, interactive viewer, RGB-D capture, and optional ZMQ subscriber.
-- `examples/open_vocab_pipeline/` — YOLO-World detection and SAM2 Tiny segmentation of wrist RGB frames.
+- `examples/open_vocab_pipeline/` — automatic VLM discovery or prompted YOLO-World detection, followed by SAM2 Tiny masks.
 - `examples/scene_graph/` — metric back-projection, wrist-to-world transforms, CLIP embeddings, and instance relations.
+- `examples/op3dsg/` — posed wrist scans, official OP3DSG integration, and a graph export for manipulation planning.
 - `examples/action_primitives/` — Jacobian IK grasp, place, tabletop push, and drawer actions with simulated contact checks.
 - `examples/maniskill3/` — a separate ManiSkill PickCube experiment.
 - `thirdparty/mujoco_menagerie/` — only the UR5e, 2F-85, and D435i model assets used here.
@@ -55,7 +56,7 @@ With the container running, open the scene or the live camera view:
 docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
   /workspace/examples/ur5e_eye_in_hand/view.py --camera overview
 docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
-  /workspace/examples/ur5e_eye_in_hand/view.py --camera wrist
+  /workspace/examples/ur5e_eye_in_hand/view.py --camera wrist --seed 1 --hb-count 3 --with-drawer
 ```
 
 Capture one 640×480 RGB-D frame:
@@ -65,9 +66,21 @@ docker exec vla_scenegraph_env /root/miniconda3/bin/python \
   /workspace/examples/ur5e_eye_in_hand/run.py --frames 1 --seed 1 --hb-count 3
 ```
 
+The viewer and capture start with the wrist tilted about 22° from vertical
+to show the sides of tabletop objects. Add `--rest-pose top-down` to compare
+the overhead framing or reproduce the perception example below.
+
+<p align="center">
+  <a href="docs/images/wrist_drawer_top_down.png"><img src="docs/images/wrist_drawer_top_down.png" width="310" alt="Overhead wrist view with the hippo outside the image and the box clipped at the right edge"></a>
+  <a href="docs/images/wrist_drawer_oblique.png"><img src="docs/images/wrist_drawer_oblique.png" width="310" alt="Angled wrist view showing the cube, frog, hippo, box, and drawer handle"></a>
+</p>
+<p align="center"><sub>Seed 1 drawer scene from the overhead pose (left) and the new oblique rest pose (right).</sub></p>
+
 Generated frames and converted object meshes go under `outputs/`; this directory is disposable and can be regenerated from the read-only dataset. See [the example guide](examples/ur5e_eye_in_hand/README.md) for gripper controls, camera close-ups, and ZMQ streaming.
 
 ## Detect and segment objects in wrist frames
+
+Omit `--prompts` to let a local VLM name and locate visible objects. The [discovery guide](examples/open_vocab_pipeline/README.md) covers setup and output scores. The examples below use explicit YOLO-World prompts for the reproducible baseline.
 
 ### Example output
 
@@ -104,6 +117,13 @@ See [the open-vocabulary example guide](examples/open_vocab_pipeline/README.md) 
 
 ## Build the 3D scene graph
 
+For a graph with fused object and part nodes, use the [OP3DSG workflow](examples/op3dsg/README.md). It captures nine wrist viewpoints of a stationary scene, runs the external OP3DSG backend, and combines its relations and affordance hypotheses with metric center offsets for downstream planning. The single-frame graph below remains the comparison baseline and the input to the current IK runner.
+
+On the 6 GB RTX 3060, the CUDA run processed the original nine-view seed 1 scan in
+27 seconds with checkpoints cached. It fused a drawer handle from two views and
+linked it to the cabinet node. Follow the [live overlay instructions](examples/op3dsg/README.md#watch-detections-as-the-gpu-run-progresses)
+to watch the object and part detections appear during inference.
+
 After a **fresh** RGB-D capture and detection run, build a world-frame graph from the saved masks and depth:
 
 ```bash
@@ -137,12 +157,13 @@ The first demo labels its cube bounds as simulator fixture data. The [action-pri
 
 Larger seed-1 objects exceed the current top-down 2F-85 grasp width. The guide includes tested `--action push` commands and a separate absolute world target for each seed-1 object. Capture a random HomebrewedDB scene once and keep its RGB-D, detection report, and graph paired: action replay reads the saved seed and object-count mode automatically. Repeated action runs receive a new numbered output directory so earlier videos remain available.
 
-To **watch** the pick and the changing graph, add `--visualize`. The window shows a MuJoCo overview, the wrist camera, and live object relations; it also saves an MP4. `--native-viewer` opens a second, mouse-controlled 3D MuJoCo window. Add `--perception-checkpoints` to run YOLO-World, SAM2, and the observed scene-graph pipeline on frames saved before and after the action:
+To **watch** the pick and the changing graph, add `--visualize`. The window shows a MuJoCo overview, the wrist camera, and live object relations; it also saves an MP4. `--native-viewer` opens a second, mouse-controlled 3D MuJoCo window. Add `--perception-checkpoints` to run discovery, SAM2, and the observed scene-graph pipeline on frames saved before and after the action. This repeatable cube example uses explicit prompts:
 
 ```bash
 docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
   /workspace/examples/action_primitives/run.py --action grasp-place \
   --visualize --perception-checkpoints \
+  --prompts 'red cube, robot gripper, table' \
   --output-dir /workspace/outputs/action_primitives/live_pick
 ```
 

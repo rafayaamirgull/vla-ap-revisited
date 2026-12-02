@@ -1,4 +1,4 @@
-"""Detect prompted objects in wrist RGB frames with YOLO-World and SAM2 Tiny."""
+"""Name and segment wrist RGB objects with a VLM or prompted YOLO-World."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from discovery import DISCOVERY_MODELS, FlorenceDetector, QwenDetector
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,9 +68,9 @@ def filter_candidates(candidates: list[dict], depth: np.ndarray | None,
                       max_mask_fraction: float, min_component_fraction: float,
                       duplicate_iou: float, allow_border_masks: bool
                       ) -> tuple[list[dict], list[dict]]:
-    """Keep distinct, depth-supported masks in descending detector-score order."""
+    """Keep distinct, depth-supported masks in detector or mask quality order."""
     accepted, rejected = [], []
-    for candidate in sorted(candidates, key=lambda item: item["confidence"], reverse=True):
+    for candidate in sorted(candidates, key=_ranking_score, reverse=True):
         mask = candidate["mask"]
         area = int(np.count_nonzero(mask))
         candidate["mask_area_px"] = area
@@ -115,13 +117,20 @@ def filter_candidates(candidates: list[dict], depth: np.ndarray | None,
     return accepted, rejected
 
 
+def _ranking_score(candidate: dict) -> float:
+    if candidate["confidence"] is not None:
+        return candidate["confidence"]
+    return candidate["mask_quality"]
+
+
 class OpenVocabPipeline:
-    def __init__(self, prompts: list[str], detector_weight: Path, segmenter_weight: Path,
+    def __init__(self, prompts: list[str] | None, detector_weight: Path, segmenter_weight: Path,
                  device: str, confidence: float, max_detections: int,
                  min_depth: float, max_depth: float, min_valid_fraction: float,
                  min_valid_pixels: int, max_mask_fraction: float,
                  min_component_fraction: float, duplicate_iou: float,
-                 allow_border_masks: bool) -> None:
+                 allow_border_masks: bool, discovery_backend: str,
+                 discovery_model: str | None) -> None:
         try:
             import torch
             from ultralytics import SAM, YOLOWorld
@@ -139,51 +148,70 @@ class OpenVocabPipeline:
         self.min_component_fraction = min_component_fraction
         self.duplicate_iou = duplicate_iou
         self.allow_border_masks = allow_border_masks
-        self.detector_weight = detector_weight
         self.segmenter_weight = segmenter_weight
-        print(f"Loading YOLO-World and SAM2 Tiny on {self.device}...", flush=True)
-        self.detector = YOLOWorld(str(detector_weight))
-        self.detector.set_classes(prompts)
+        if prompts is None:
+            self.detector_name = "Qwen3-VL" if discovery_backend == "qwen" else "Florence-2"
+            self.detector_model = discovery_model or DISCOVERY_MODELS[discovery_backend]
+        else:
+            self.detector_name = "YOLO-World"
+            self.detector_model = str(detector_weight)
+        print(f"Loading {self.detector_name} and SAM2 Tiny on {self.device}...", flush=True)
+        if prompts is None:
+            detector = QwenDetector if discovery_backend == "qwen" else FlorenceDetector
+            self.detector = detector(self.detector_model, self.device,
+                                     detector_weight.parent / discovery_backend)
+        else:
+            self.detector = YOLOWorld(str(detector_weight))
+            self.detector.set_classes(prompts)
         self.segmenter = SAM(str(segmenter_weight))
 
     def infer(self, bgr: np.ndarray, depth: np.ndarray | None
               ) -> tuple[list[dict], list[dict], float, float]:
         started = time.perf_counter()
-        result = self.detector.predict(
-            source=bgr, imgsz=640, conf=self.confidence,
-            max_det=self.max_detections * 3,
-            device=self.device, verbose=False,
-        )[0]
+        if self.prompts is None:
+            proposals = self.detector.predict(bgr, self.max_detections * 3)
+            vocabulary = list(dict.fromkeys(label for label, _ in proposals))
+            candidates = [(box, None, vocabulary.index(label), label)
+                          for label, box in proposals]
+        else:
+            result = self.detector.predict(
+                source=bgr, imgsz=640, conf=self.confidence,
+                max_det=self.max_detections * 3, device=self.device, verbose=False,
+            )[0]
+            boxes = result.boxes
+            candidates = [] if boxes is None else [
+                (box, float(score), int(class_id), self.prompts[int(class_id)])
+                for box, score, class_id in zip(boxes.xyxy.cpu().numpy(),
+                                                boxes.conf.cpu().numpy(),
+                                                boxes.cls.cpu().numpy(), strict=True)]
         detect_ms = (time.perf_counter() - started) * 1000
-        boxes = result.boxes
-        if boxes is None or len(boxes) == 0:
+        if not candidates:
             return [], [], detect_ms, 0.0
 
-        xyxy = boxes.xyxy.cpu().numpy()
-        scores = boxes.conf.cpu().numpy()
-        class_ids = boxes.cls.cpu().numpy().astype(int)
         started = time.perf_counter()
         segmented = self.segmenter.predict(
-            source=bgr, bboxes=xyxy.tolist(), conf=0.0, device=self.device, verbose=False,
+            source=bgr, bboxes=[list(box) for box, *_ in candidates],
+            conf=0.0, device=self.device, verbose=False,
         )[0]
         segment_ms = (time.perf_counter() - started) * 1000
         masks = segmented.masks
-        if masks is None or len(masks.data) != len(xyxy):
-            raise RuntimeError("SAM2 returned a different mask count than YOLO-World boxes; "
+        if masks is None or len(masks.data) != len(candidates):
+            raise RuntimeError("SAM2 returned a different mask count than the detector boxes; "
                                "refusing to pair masks with the wrong labels")
 
         height, width = bgr.shape[:2]
         detections = []
-        for index, (box, score, class_id, mask_tensor) in enumerate(
-            zip(xyxy, scores, class_ids, masks.data)
+        for index, ((box, score, class_id, label), mask_tensor, quality) in enumerate(
+            zip(candidates, masks.data, segmented.boxes.conf.cpu().numpy(), strict=True)
         ):
             mask = mask_tensor.cpu().numpy().astype(np.uint8)
             if mask.shape != (height, width):
                 mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
             detections.append({
-                "label": self.prompts[class_id],
-                "class_id": int(class_id),
-                "confidence": float(score),
+                "label": label,
+                "class_id": class_id,
+                "confidence": score,
+                "mask_quality": float(quality),
                 "box_xyxy": [float(value) for value in box],
                 "mask": mask.astype(bool),
                 "candidate_index": index,
@@ -216,7 +244,9 @@ def save_frame(bgr: np.ndarray, detections: list[dict], rejected: list[dict],
         overlay[mask] = (0.55 * overlay[mask] + 0.45 * np.asarray(color)).astype(np.uint8)
         x1, y1, x2, y2 = (round(value) for value in detection["box_xyxy"])
         cv2.rectangle(overlay, (x1, y1), (x2, y2), color, 2)
-        caption = f"{detection['label']} {detection['confidence']:.5f}"
+        caption = detection["label"]
+        if detection["confidence"] is not None:
+            caption += f" {detection['confidence']:.5f}"
         (text_width, text_height), _ = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
         text_x = min(max(x1, 0), max(0, bgr.shape[1] - text_width - 4))
         text_y = max(text_height + 4, y1 - 7)
@@ -236,12 +266,17 @@ def save_frame(bgr: np.ndarray, detections: list[dict], rejected: list[dict],
     overlay_path = output_dir / f"{stem}_overlay.png"
     if not cv2.imwrite(str(overlay_path), overlay):
         raise OSError(f"Could not save {overlay_path}")
+    vocabulary = pipeline.prompts
+    if vocabulary is None:
+        labels_by_id = {item["class_id"]: item["label"] for item in detections + rejected}
+        vocabulary = [labels_by_id[index] for index in sorted(labels_by_id)]
     report = {
         "source": source,
         "inputs": inputs,
         "image_size": {"width": bgr.shape[1], "height": bgr.shape[0]},
-        "prompts": pipeline.prompts,
-        "models": {"detector": str(pipeline.detector_weight),
+        "detection_mode": "discovery" if pipeline.prompts is None else "prompted",
+        "prompts": vocabulary,
+        "models": {"detector": pipeline.detector_model,
                    "segmenter": str(pipeline.segmenter_weight)},
         "timing_ms": {"detector": round(detect_ms, 1), "segmenter": round(segment_ms, 1)},
         "camera_metadata": camera_metadata,
@@ -259,7 +294,7 @@ def save_frame(bgr: np.ndarray, detections: list[dict], rejected: list[dict],
     (output_dir / f"{stem}_detections.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"{stem}: {len(records)} detections ({len(rejected)} filtered), YOLO {detect_ms:.0f} ms, "
+    print(f"{stem}: {len(records)} detections ({len(rejected)} filtered), {pipeline.detector_name} {detect_ms:.0f} ms, "
           f"SAM2 {segment_ms:.0f} ms -> {overlay_path}", flush=True)
 
 
@@ -338,11 +373,11 @@ def main() -> None:
     source.add_argument("--input", type=Path, help="one saved wrist PNG or its output directory")
     source.add_argument("--connect", metavar="ENDPOINT", help="subscribe to run.py's RGB-D ZMQ stream")
     parser.add_argument("--prompts", type=parse_prompts,
-                        default=parse_prompts("red cube, green bell pepper, toy car"),
-                        help="comma-separated object names (default: red cube, green bell pepper, toy car)")
+                        help="comma-separated YOLO-World targets; omit for VLM discovery")
     parser.add_argument("--frames", type=int, default=1, help="number of frames; 0 means all/continuous")
     parser.add_argument("--confidence", type=float, default=0.15, help="YOLO detection threshold")
-    parser.add_argument("--max-detections", type=int, default=5)
+    parser.add_argument("--max-detections", type=int,
+                        help="maximum retained detections (default: 5 prompted, 20 discovery)")
     parser.add_argument("--min-depth", type=float, default=0.15,
                         help="near limit for RGB-D mask filtering, meters")
     parser.add_argument("--max-depth", type=float, default=2.0,
@@ -357,9 +392,14 @@ def main() -> None:
     parser.add_argument("--device", default="auto", help="auto, cpu, or a CUDA device such as 0")
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_OUTPUT / "models")
     parser.add_argument("--detector-model", default="yolov8s-worldv2.pt")
+    parser.add_argument("--discovery-backend", choices=("qwen", "florence"),
+                        default="qwen", help="VLM used when --prompts is omitted")
+    parser.add_argument("--discovery-model", help="override the selected VLM checkpoint")
     parser.add_argument("--segmenter-model", default="sam2_t.pt")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
+    if args.max_detections is None:
+        args.max_detections = 5 if args.prompts is not None else 20
     if (args.frames < 0 or not 0 <= args.confidence <= 1 or args.max_detections < 1 or
             not 0 < args.min_depth < args.max_depth or
             not 0 <= args.min_valid_depth_fraction <= 1 or args.min_valid_depth_pixels < 1 or
@@ -374,7 +414,8 @@ def main() -> None:
         args.confidence, args.max_detections, args.min_depth, args.max_depth,
         args.min_valid_depth_fraction, args.min_valid_depth_pixels,
         args.max_mask_fraction, args.min_largest_component_fraction,
-        args.duplicate_mask_iou, args.allow_border_masks,
+        args.duplicate_mask_iou, args.allow_border_masks, args.discovery_backend,
+        args.discovery_model,
     )
     if args.connect:
         run_stream(args.connect, args.frames, pipeline, args.output_dir)

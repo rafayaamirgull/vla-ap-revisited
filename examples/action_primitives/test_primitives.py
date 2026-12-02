@@ -17,6 +17,22 @@ from visualizer import reserve_output_dir
 
 
 class ActionPrimitivesPhysicsTest(unittest.TestCase):
+    def test_oblique_observation_changes_view_with_same_mount_and_scene(self) -> None:
+        scene = build_scene(cube_only=True, with_drawer=True)
+        control = scene_module.camera_metadata(scene.model, initialize(scene), 0, scene)
+        observation = scene_module.camera_metadata(
+            scene.model, initialize(scene, rest_pose="oblique"), 0, scene)
+        optical = np.asarray(observation["world_from_camera_optical"])
+        tilt_degrees = np.rad2deg(np.arccos(-optical[2, 2]))
+        self.assertGreater(tilt_degrees, 18)
+        self.assertLess(tilt_degrees, 28)
+        np.testing.assert_allclose(observation["kinematic_chain"]["ee_from_camera_optical"],
+                                   control["kinematic_chain"]["ee_from_camera_optical"],
+                                   atol=1e-8)
+        np.testing.assert_allclose(
+            observation["objects"][0]["world_position_m"],
+            control["objects"][0]["world_position_m"], atol=1e-4)
+
     def test_cube_is_lifted_and_released_in_place_region(self) -> None:
         scene = build_scene(cube_only=True)
         data = initialize(scene)

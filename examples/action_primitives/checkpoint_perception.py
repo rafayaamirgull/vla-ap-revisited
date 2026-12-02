@@ -83,7 +83,7 @@ def _comparison_image(frames: list[dict], output_dir: Path) -> Path:
     return destination
 
 
-def process_checkpoints(capture_dir: Path, output_dir: Path, prompts: str,
+def process_checkpoints(capture_dir: Path, output_dir: Path, prompts: str | None,
                         confidence: float) -> dict:
     """Build independent observed graphs for saved RGB-D action checkpoints.
 
@@ -93,7 +93,7 @@ def process_checkpoints(capture_dir: Path, output_dir: Path, prompts: str,
     """
     capture_dir = Path(capture_dir)
     output_dir = Path(output_dir)
-    if not prompts.strip() or not 0 <= confidence <= 1:
+    if (prompts is not None and not prompts.strip()) or not 0 <= confidence <= 1:
         raise ValueError("Prompts must be nonempty and confidence must be in [0, 1]")
     names = _checkpoint_names(output_dir)
     images = ([capture_dir / f"{stem}_rgb.png" for stem in sorted(names)] if names else
@@ -115,11 +115,14 @@ def process_checkpoints(capture_dir: Path, output_dir: Path, prompts: str,
     graph_dir = checkpoint_root / "perceived_graph"
     perception_dir.mkdir(parents=True, exist_ok=True)
     graph_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run([
+    detector_command = [
         sys.executable, str(ROOT / "examples" / "open_vocab_pipeline" / "run.py"),
-        "--input", str(capture_dir), "--frames", str(len(stems)), "--prompts", prompts,
-        "--confidence", str(confidence), "--output-dir", str(perception_dir),
-    ], check=True)
+        "--input", str(capture_dir), "--frames", str(len(stems)),
+        "--output-dir", str(perception_dir),
+    ]
+    if prompts is not None:
+        detector_command.extend(["--prompts", prompts, "--confidence", str(confidence)])
+    subprocess.run(detector_command, check=True)
     subprocess.run([
         sys.executable, str(ROOT / "examples" / "scene_graph" / "run.py"),
         "--detections", str(perception_dir), "--frames", str(len(stems)),
@@ -170,7 +173,8 @@ def process_checkpoints(capture_dir: Path, output_dir: Path, prompts: str,
         })
 
     comparison = {
-        "source": "wrist_rgbd_yolo_world_sam2_clip_scene_graph",
+        "source": "wrist_rgbd_sam2_clip_scene_graph",
+        "detection_mode": "prompted" if prompts is not None else "discovery",
         "identity": "Instance IDs are assigned independently in each checkpoint; no tracking.",
         "absence_policy": "A missing node means unobserved from this camera, not absent.",
         "frames": frames,

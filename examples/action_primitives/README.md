@@ -86,6 +86,7 @@ or pull:
 docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
   /workspace/examples/action_primitives/run.py --action grasp-place \
   --visualize --perception-checkpoints \
+  --prompts 'red cube, robot gripper, table' \
   --output-dir /workspace/outputs/action_primitives/live_pick
 ```
 
@@ -118,7 +119,8 @@ placement. A push moves an object node while its `on table` edge remains. The
 drawer node moves from closed to open during `pull`, then back during
 `pull-push`.
 
-`--perception-checkpoints` additionally runs the existing YOLO-World/SAM2 and
+`--perception-checkpoints` additionally runs VLM discovery (or YOLO-World
+with `--prompts`), SAM2, and
 3D scene-graph stages on saved wrist RGB-D frames **after** the live action.
 These are separate observed graphs with frame-local IDs. With the default
 camera and filtering, the cube is detected before grasp and after place, but
@@ -161,6 +163,8 @@ between frames. The action runner accepts only frame 0, checks the capture
 fingerprints, rebuilds the scene from its recorded seed and object list, and
 rejects a replay whose initial object poses differ. A HomebrewedDB graph needs
 the same dataset mounted at `/datasets/homebrewed` for this check.
+The capture can use the oblique rest pose. Its RGB-D graph uses world
+coordinates, and the action runner starts from its top-down control pose.
 
 **Capture seeds belong only to the simulator capture command.** Perception and
 action replay read the seed and the exact object-count mode from capture
