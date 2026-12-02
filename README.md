@@ -2,6 +2,8 @@
 
 This project runs a UR5e with a Robotiq 2F-85 gripper and a side-mounted RealSense D435i in MuJoCo. The camera looks along the gripper approach axis. A red cube and two or three HomebrewedDB objects appear on the table with their original colors.
 
+[OP3DSG GPU commands and results](#run-op3dsg-on-a-wrist-scan)
+
 ## Preview
 
 <p align="center">
@@ -28,7 +30,7 @@ Object choice and placement are repeatable with a seed. The RealSense image is 6
 - `examples/maniskill3/` — a separate ManiSkill PickCube experiment.
 - `thirdparty/mujoco_menagerie/` — only the UR5e, 2F-85, and D435i model assets used here.
 - `thirdparty/maniskill3/` — ManiSkill 3.0.1 package source and bundled assets.
-- `docs/images/` — tabletop scenes, camera views, and open-vocabulary results.
+- `docs/images/` — tabletop scenes, camera views, perception results, and fused graphs.
 - `videos/ms3_benchmark/` — existing ManiSkill benchmark recordings.
 
 The Docker image has separate Python environments: `/root/miniconda3/bin/python` for MuJoCo and `/root/miniconda3/envs/maniskill/bin/python` for ManiSkill 3.0.1. The ManiSkill example can load the source copy under `thirdparty/maniskill3` through `PYTHONPATH`.
@@ -115,14 +117,85 @@ docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
 
 See [the open-vocabulary example guide](examples/open_vocab_pipeline/README.md) for saved-frame, directory, and live ZMQ modes, plus the mask and JSON outputs.
 
-## Build the 3D scene graph
+## Run OP3DSG on a wrist scan
 
-For a graph with fused object and part nodes, use the [OP3DSG workflow](examples/op3dsg/README.md). It captures nine wrist viewpoints of a stationary scene, runs the external OP3DSG backend, and combines its relations and affordance hypotheses with metric center offsets for downstream planning. The single-frame graph below remains the comparison baseline and the input to the current IK runner.
+OP3DSG tags and segments objects and parts in nine posed wrist RGB-D views of a stationary scene. It fuses those observations into world-frame point clouds and links detected parts to their parent objects. The graph export includes each node's center, pairwise distances, and the evidence behind each relation.
 
-On the 6 GB RTX 3060, the CUDA run processed the original nine-view seed 1 scan in
-27 seconds with checkpoints cached. It fused a drawer handle from two views and
-linked it to the cabinet node. Follow the [live overlay instructions](examples/op3dsg/README.md#watch-detections-as-the-gpu-run-progresses)
-to watch the object and part detections appear during inference.
+### Latest GPU result
+
+<p align="center"><a href="docs/images/op3dsg_wrist_overlays_seed1.png"><img src="docs/images/op3dsg_wrist_overlays_seed1.png" width="1000" alt="The same wrist view with OP3DSG's cube detection on the left and drawer handle detection on the right"></a></p>
+<p align="center"><sub>Seed 1 · object and part overlays from wrist view 5 of 9.</sub></p>
+
+<p align="center"><a href="docs/images/op3dsg_fused_graph_seed1.png"><img src="docs/images/op3dsg_fused_graph_seed1.png" width="1000" alt="Fused world-frame points and the OP3DSG graph, with box and cabinet connected by with and near relations and the cabinet linked to the handle"></a></p>
+<p align="center"><sub>The fused cabinet has a handle part. OP3DSG proposes <code>with</code> and <code>near</code> in both directions between the two objects.</sub></p>
+
+On the RTX 3060, the part pass fused two object nodes and one part node. OP3DSG labeled the drawer fixture `cabinet` and the red cube `box` in the fused graph. The three HomebrewedDB objects were absent from the graph.
+
+### Capture and export nine views
+
+Start the [MuJoCo container](#run-the-ur5e-scene) from the repository root. Set up the [OP3DSG checkout and Conda environment](examples/op3dsg/README.md#run-the-official-backend) and prepare the [6 GB GPU checkpoints](examples/op3dsg/README.md#gpu-memory-on-the-6-gb-rtx-3060) once. Run the following blocks in the same Bash shell. The capture starts at the angled wrist pose. For a cube and drawer scene without HomebrewedDB, replace `--hb-count 3` with `--cube-only`.
+
+```bash
+BASE=outputs/op3dsg
+STAMP=$(date +%Y%m%d_%H%M%S)
+CAP="$BASE/wrist_$STAMP"
+SCAN="$BASE/tabletop_$STAMP"
+OUT="$BASE/upstream"
+OP="/workspace/$BASE/OP3DSG"
+
+docker exec -e MUJOCO_GL=glfw vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/op3dsg/capture_wrist.py --seed 1 --hb-count 3 --with-drawer \
+  --output-dir "/workspace/$CAP"
+docker exec vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/op3dsg/export_rgbd.py \
+  --capture-dir "/workspace/$CAP" --output-dir "/workspace/$SCAN"
+```
+
+### Run the GPU backend and watch detections
+
+The first pass identifies objects automatically. The second uses those object labels to select candidate part names and fuses the parts it finds. Both passes run locally without text prompts or an API key.
+
+```bash
+run_op3dsg() {
+  docker exec -e OMP_NUM_THREADS=6 -e MKL_NUM_THREADS=6 -e PYTHONHASHSEED=0 \
+    vla_scenegraph_env /root/miniconda3/envs/op3dsg/bin/python \
+    /workspace/examples/op3dsg/run_backend.py prior \
+    --op3dsg-root "$OP" --input-dir "/workspace/$SCAN" --output-root "/workspace/$OUT" \
+    --min-detections 2 --device cuda --sam-amp \
+    --sam-vit-b "$OP/checkpoints/sam_vit_b_01ec64.pth" \
+    --ram-checkpoint "$OP/checkpoints/ram_swin_large_14m_inference.pth" "$@"
+}
+
+RESULT="$OUT/${SCAN##*/}"
+run_op3dsg --run-name tabletop_gpu
+```
+
+Once the first pass finishes, start the part pass and open the desktop viewer. It needs Tkinter on the host. The viewer follows the latest processed view, lets you step through earlier ones, and shows the fused object-to-part links when the graph is ready.
+
+```bash
+PART_RUN="$RESULT/tabletop_gpu_parts"
+run_op3dsg --run-name tabletop_gpu_parts \
+  --part-vocabulary-from "/workspace/$RESULT/tabletop_gpu/scene_graph/initial_3d_scene_graph.json" &
+backend_pid=$!
+python3 examples/op3dsg/watch_run.py --scan-dir "$SCAN" --run-dir "$PART_RUN"
+wait "$backend_pid"
+```
+
+For a headless run, execute just the `run_op3dsg` invocation with the trailing `&` removed.
+
+### Inspect the fused graph
+
+```bash
+GRAPH="$PART_RUN/scene_graph"
+docker exec vla_scenegraph_env /root/miniconda3/envs/op3dsg/bin/python \
+  /workspace/examples/op3dsg/inspect_graph.py \
+  --prior "/workspace/$GRAPH/initial_3d_scene_graph.json" \
+  --output "/workspace/$GRAPH/manipulation_graph.json"
+```
+
+The part run saves per-view mask and box overlays under `object/gsa_vis_ram/` and `part/gsa_vis_ram/`, fused clouds under each branch's `pcd_saves/`, and graph JSON under `scene_graph/`. The current IK runner still uses the single-frame graph below. OP3DSG part centers can guide target selection, with contact, articulation, and reachability checked separately.
+
+## Build a single-frame 3D scene graph
 
 After a **fresh** RGB-D capture and detection run, build a world-frame graph from the saved masks and depth:
 
