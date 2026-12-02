@@ -100,6 +100,12 @@ docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
   /workspace/examples/ur5e_eye_in_hand/view.py --camera wrist
 ```
 
+The viewer and RGB-D capture default to an oblique arm rest pose. The
+RealSense looks across the table at about 22° from vertical, so the wrist
+image includes more of the objects' sides. The camera moves with the arm
+and keeps its existing wrist mount. Add `--rest-pose top-down` for overhead
+framing, or `--with-drawer` to preview the drawer fixture.
+
 Add `--sweep-radians 0.1` to either command to move the arm gently and see the
 camera follow the gripper. The RGB-D recording script above still saves the
 virtual camera's 640x480 images and depth arrays. MuJoCo uses an idealized

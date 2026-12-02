@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+from discovery import parse_qwen_boxes
 from run import filter_candidates
 
 
@@ -13,6 +14,16 @@ def candidate(index, score, mask):
 
 
 class FilteringTests(unittest.TestCase):
+    def test_generated_labels_keep_valid_boxes_in_image_coordinates(self):
+        response = """Objects I can see:
+        ```json
+        [{"label": " blue  clamp ", "bbox_2d": [250, 125, 500, 750]},
+         {"label": "reversed", "bbox_2d": [900, 0, 100, 300]},
+         {"label": "invalid", "bbox_2d": [1, 2, 3]}]
+        ```"""
+        self.assertEqual(parse_qwen_boxes(response, 640, 480, 10),
+                         [("blue clamp", [160.0, 60.0, 320.0, 360.0])])
+
     def test_depth_duplicate_fragment_and_border_rejections(self):
         depth = np.ones((20, 20), dtype=np.float32)
         first = np.zeros((20, 20), dtype=bool)

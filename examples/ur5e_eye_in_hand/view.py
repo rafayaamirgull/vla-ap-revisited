@@ -10,7 +10,7 @@ from pathlib import Path
 import mujoco
 import mujoco.viewer
 
-from run import CAMERA_NAME, GRIPPER_ACTUATOR_NAME, HOME, build_scene
+from run import CAMERA_NAME, DEFAULT_REST_POSE, GRIPPER_ACTUATOR_NAME, REST_POSES, build_scene
 
 
 def main() -> None:
@@ -35,6 +35,9 @@ def main() -> None:
     parser.add_argument("--hb-count", type=int, choices=(2, 3), help="otherwise randomly choose 2 or 3 objects")
     parser.add_argument("--seed", type=int, help="repeatable object choice and placement")
     parser.add_argument("--include-large", action="store_true", help="allow all 33 models, including large ones")
+    parser.add_argument("--with-drawer", action="store_true", help="show the articulated drawer fixture")
+    parser.add_argument("--rest-pose", choices=REST_POSES, default=DEFAULT_REST_POSE,
+                        help="starting wrist view (default: oblique)")
     args = parser.parse_args()
     if args.seconds < 0 or not 0 <= args.sweep_radians <= 0.25:
         parser.error("--seconds must be >= 0 and --sweep-radians must be in [0, 0.25]")
@@ -43,7 +46,8 @@ def main() -> None:
     if args.gripper_demo and args.gripper_command:
         parser.error("use either --gripper-demo or --gripper-command")
 
-    scene = build_scene(args.hb_root, args.seed, args.hb_count, args.include_large)
+    scene = build_scene(args.hb_root, args.seed, args.hb_count, args.include_large,
+                        with_drawer=args.with_drawer)
     model = scene.model
     if scene.seed is not None:
         selected = [item["object_id"] for item in scene.objects if item["object_id"] is not None]
@@ -52,8 +56,9 @@ def main() -> None:
         print("HomebrewedDB not mounted; showing the cube only.", flush=True)
     data = mujoco.MjData(model)
     mujoco.mj_resetData(model, data)
-    data.qpos[:6] = HOME
-    data.ctrl[:6] = HOME
+    rest_qpos = REST_POSES[args.rest_pose]
+    data.qpos[:6] = rest_qpos
+    data.ctrl[:6] = rest_qpos
     gripper_actuator_id = model.actuator(GRIPPER_ACTUATOR_NAME).id
     data.ctrl[gripper_actuator_id] = args.gripper_command
     mujoco.mj_forward(model, data)
@@ -88,7 +93,7 @@ def main() -> None:
             while viewer.is_running() and (args.seconds == 0 or time.monotonic() - started < args.seconds):
                 step_started = time.monotonic()
                 if args.sweep_radians:
-                    data.ctrl[0] = HOME[0] + args.sweep_radians * math.sin(
+                    data.ctrl[0] = rest_qpos[0] + args.sweep_radians * math.sin(
                         2.0 * math.pi * (data.time - settled_time) / 4.0
                     )
                 if args.gripper_demo:

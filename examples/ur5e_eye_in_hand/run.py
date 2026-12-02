@@ -29,6 +29,11 @@ CAMERA_NAME = "realsense/rgbd"
 GRIPPER_ACTUATOR_NAME = "gripper/fingers_actuator"
 GRIPPER_PINCH_SITE_NAME = "gripper/pinch"
 HOME = np.array([-1.5708, -1.5708, 1.5708, -1.5708, -1.5708, 0.0])
+# Keep the optical axis aimed into the workspace while tilting the wrist.
+# The top-down HOME remains the starting pose for the contact controllers.
+OBSERVATION_HOME = np.array([-2.2426, -2.3135, 1.9727, -1.5453, -1.3294, -0.6331])
+REST_POSES = {"oblique": OBSERVATION_HOME, "top-down": HOME}
+DEFAULT_REST_POSE = "oblique"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MENAGERIE_ROOT = PROJECT_ROOT / "thirdparty" / "mujoco_menagerie"
 ROBOT_XML = MENAGERIE_ROOT / "universal_robots_ur5e" / "ur5e.xml"
@@ -350,6 +355,24 @@ def capture(renderer: mujoco.Renderer, data: mujoco.MjData) -> tuple[np.ndarray,
     return rgb, depth
 
 
+def capture_metadata(model: mujoco.MjModel, data: mujoco.MjData, frame: int,
+                     scene: SceneBuild, rgb: np.ndarray, depth: np.ndarray) -> dict:
+    metadata = camera_metadata(model, data, frame, scene)
+    metadata["capture_fingerprints"] = {
+        "rgb_sha256": hashlib.sha256(rgb.tobytes()).hexdigest(),
+        "depth_sha256": hashlib.sha256(depth.tobytes()).hexdigest(),
+    }
+    return metadata
+
+
+def save_capture(output_dir: Path, stem: str, rgb: np.ndarray, depth: np.ndarray,
+                 metadata: dict) -> None:
+    (output_dir / f"{stem}_rgb.png").write_bytes(rgb_png(rgb))
+    np.save(output_dir / f"{stem}_depth.npy", depth)
+    (output_dir / f"{stem}_camera.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frames", type=int, default=1, help="0 streams forever")
@@ -366,6 +389,8 @@ def main() -> None:
                         help="disable HomebrewedDB placement for a repeatable cube control fixture")
     parser.add_argument("--with-drawer", action="store_true",
                         help="add an articulated drawer with a top-graspable pull handle")
+    parser.add_argument("--rest-pose", choices=REST_POSES, default=DEFAULT_REST_POSE,
+                        help="starting wrist view (default: oblique)")
     parser.add_argument("--gripper-command", type=float, default=0.0,
                         help="2F-85 command from 0 (open) to 255 (closed)")
     args = parser.parse_args()
@@ -401,8 +426,9 @@ def main() -> None:
         print("HomebrewedDB not mounted; showing the cube only.", flush=True)
     data = mujoco.MjData(model)
     mujoco.mj_resetData(model, data)
-    data.qpos[:6] = HOME
-    data.ctrl[:6] = HOME
+    rest_qpos = REST_POSES[args.rest_pose]
+    data.qpos[:6] = rest_qpos
+    data.ctrl[:6] = rest_qpos
     data.ctrl[model.actuator(GRIPPER_ACTUATOR_NAME).id] = args.gripper_command
     mujoco.mj_forward(model, data)
 
@@ -425,18 +451,11 @@ def main() -> None:
                     time.sleep(max(0.0, wall_start + frame / args.fps - time.monotonic()))
                 mujoco.mj_forward(model, data)
                 rgb, depth = capture(renderer, data)
-                meta = camera_metadata(model, data, frame, scene)
-                meta["capture_fingerprints"] = {
-                    "rgb_sha256": hashlib.sha256(rgb.tobytes()).hexdigest(),
-                    "depth_sha256": hashlib.sha256(depth.tobytes()).hexdigest(),
-                }
+                meta = capture_metadata(model, data, frame, scene, rgb, depth)
+                meta["rest_pose"] = args.rest_pose
                 stem = f"frame_{frame:04d}"
                 if not args.no_save:
-                    (args.output_dir / f"{stem}_rgb.png").write_bytes(rgb_png(rgb))
-                    np.save(args.output_dir / f"{stem}_depth.npy", depth)
-                    (args.output_dir / f"{stem}_camera.json").write_text(
-                        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
-                    )
+                    save_capture(args.output_dir, stem, rgb, depth, meta)
                 if publisher is not None:
                     publisher.send_multipart([
                         b"rgbd", json.dumps(meta).encode("utf-8"),

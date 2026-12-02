@@ -25,18 +25,18 @@ if scene_spec is None or scene_spec.loader is None:
 scene_module = importlib.util.module_from_spec(scene_spec)
 sys.modules[scene_spec.name] = scene_module
 scene_spec.loader.exec_module(scene_module)
-HOME = scene_module.HOME
 SceneBuild = scene_module.SceneBuild
 build_scene = scene_module.build_scene
 
 
 def initialize(scene: SceneBuild, stop_time: float = 0.5,
-               gripper_command: float = 0.0) -> mujoco.MjData:
+               gripper_command: float = 0.0, *, rest_pose: str = "top-down") -> mujoco.MjData:
     model = scene.model
     data = mujoco.MjData(model)
     mujoco.mj_resetData(model, data)
-    data.qpos[:6] = HOME
-    data.ctrl[:6] = HOME
+    rest_qpos = scene_module.REST_POSES[rest_pose]
+    data.qpos[:6] = rest_qpos
+    data.ctrl[:6] = rest_qpos
     data.ctrl[model.actuator("gripper/fingers_actuator").id] = gripper_command
     mujoco.mj_forward(model, data)
     if stop_time < 0.5 or stop_time > 10:
@@ -173,9 +173,9 @@ def main() -> None:
     parser.add_argument("--playback-speed", type=float, default=1.0,
                         help="live playback speed; 1.0 follows simulation time")
     parser.add_argument("--perception-checkpoints", action="store_true",
-                        help="run YOLO-World/SAM2 and scene graph on action checkpoints")
-    parser.add_argument("--prompts", default="red cube, robot gripper, table",
-                        help="YOLO-World prompts for --perception-checkpoints")
+                        help="run perception and scene graph on action checkpoints")
+    parser.add_argument("--prompts",
+                        help="use YOLO-World targets instead of VLM discovery at checkpoints")
     parser.add_argument("--confidence", type=float, default=0.003,
                         help="YOLO-World score threshold for checkpoints")
     args = parser.parse_args()

@@ -178,7 +178,9 @@ def make_graph(report_path: Path, encoder: ClipEncoder, args: argparse.Namespace
         node = {
             "id": object_id, "type": "object", "label": detection["label"],
             "geometry_source": "masked_depth_largest_metric_cluster",
-            "detection_confidence": float(detection["confidence"]),
+            "detection_confidence": (float(detection["confidence"])
+                                     if detection["confidence"] is not None else None),
+            "mask_quality": detection.get("mask_quality"),
             "mask_index": index, "mask_file": detection["mask_file"],
             "centroid_world_m": np.median(selected, axis=0).tolist(),
             "world_aabb_m": observed_aabb(selected),
@@ -252,6 +254,7 @@ def make_graph(report_path: Path, encoder: ClipEncoder, args: argparse.Namespace
                    "pose_source": pose_source,
                    "kinematic_chain": metadata.get("kinematic_chain")},
         "provenance": {"detections_report": str(report_path),
+                       "detection_mode": report.get("detection_mode", "prompted"),
                        "rgb_sha256": report["inputs"]["rgb"]["sha256"],
                        "depth_sha256": report["inputs"]["depth"]["sha256"],
                        "detector_model": report["models"]["detector"],
