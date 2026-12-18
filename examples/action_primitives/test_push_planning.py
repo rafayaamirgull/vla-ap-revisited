@@ -11,6 +11,22 @@ from run import build_scene, fixture_graph, initialize
 
 
 class PushPlanningTest(unittest.TestCase):
+    def test_edge_push_uses_a_copy_before_execution(self) -> None:
+        scene = build_scene(cube_only=True)
+        data = initialize(scene)
+        controller = ActionPrimitives(scene.model, data, fixture_graph(scene, data), scene.objects)
+        time, qpos, ctrl = data.time, data.qpos.copy(), data.ctrl.copy()
+        edge = controller.plan_edge_push("object_00", "red_cube")
+        self.assertEqual(data.time, time)
+        np.testing.assert_array_equal(data.qpos, qpos)
+        np.testing.assert_array_equal(data.ctrl, ctrl)
+        result = controller.push_off_table("object_00", "red_cube", *edge)
+        self.assertTrue(result.evidence["tool_contact_during_push"])
+        self.assertTrue(result.evidence["floor_contact"])
+        self.assertFalse(result.evidence["table_contact"])
+        with self.assertRaisesRegex(ActionError, "supported"):
+            controller.plan_edge_push("object_00", "red_cube")
+
     def test_invalid_axis_and_reachability_preview_do_not_advance_physics(self) -> None:
         scene = build_scene(cube_only=True)
         data = initialize(scene)

@@ -27,6 +27,7 @@ Object choice and placement are repeatable with a seed. The RealSense image is 6
 - `examples/scene_graph/` — metric back-projection, wrist-to-world transforms, CLIP embeddings, and instance relations.
 - `examples/op3dsg/` — posed wrist scans, official OP3DSG integration, and a graph export for manipulation planning.
 - `examples/action_primitives/` — Jacobian IK grasp, place, tabletop push, and drawer actions with simulated contact checks.
+- `examples/action_graph/` — Qwen3-VL planning, verified IK demonstrations and experimental SmolVLA control.
 - `examples/maniskill3/` — a separate ManiSkill PickCube experiment.
 - `thirdparty/mujoco_menagerie/` — only the UR5e, 2F-85, and D435i model assets used here.
 - `thirdparty/maniskill3/` — ManiSkill 3.0.1 package source and bundled assets.
@@ -241,6 +242,97 @@ docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
 ```
 
 The live graph reads simulator poses and contacts and is labeled **simulator state**. The checkpoint graphs come from wrist RGB-D perception. The held cube can be outside the wrist camera's usable view even while the live graph shows it in the gripper; the guide explains this distinction and the saved files.
+
+## Generate an action graph with Qwen3-VL
+
+After building the [single-frame graph](#build-a-single-frame-3d-scene-graph), give the planner a goal. It loads the matching wrist image from the detection report, verifies the RGB fingerprint, and sends the image and a compact graph to [Qwen3-VL-4B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct) on CUDA with 4-bit NF4 weights. Use `--planner qwen2.5` to compare with the original 3B planner.
+
+```bash
+docker exec vla_scenegraph_env /root/miniconda3/bin/python -m pip install \
+  -r /workspace/examples/open_vocab_pipeline/requirements-discovery.txt
+docker exec vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/action_graph/run.py \
+  --scene-graph /workspace/outputs/seed1_graph/frame_0000_scene_graph.json \
+  --goal "Pick up the red cube and place it at world XY [0.30, 0.40] meters."
+```
+
+The planner prints each step and writes a directed sequence with preconditions and postconditions to `outputs/action_graph/plan_*/action_graph.json`. These are proposals for inspection. Physical execution and contact checks belong to the action primitives. The [action graph guide](examples/action_graph/README.md) includes the OP3DSG drawer example, prompt preview, and validation rules.
+
+### Describe an outcome and watch the robot
+
+You can describe the desired result without naming a primitive, supplying coordinates or finding a scene ID. Qwen interprets the request, checks its proposed actions and matches object descriptions against the wrist image and scene graph. The geometry solver computes destinations and the UR5e controller executes the validated sequence in one MuJoCo simulation.
+
+```bash
+docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/action_graph/run.py \
+  --scene-graph /workspace/outputs/seed1_graph/frame_0000_scene_graph.json \
+  --goal "The little red block belongs beside the hippo." \
+  --visualize
+```
+
+Try changing just `--goal` on this seed-1 scene.
+
+| Request | Expected behavior |
+| --- | --- |
+| "Can you keep the smallest object in your hand?" | Identify the smallest observed object and hold it |
+| "Pick up the red cube and hold it for 10 seconds." | Lift the cube, then maintain grip for 10 simulated seconds with a live countdown |
+| "I want the red thing in the middle of the table." | Find a clear place near the center |
+| "Slide the red block 12 cm forward without lifting it." | Push along world +Y |
+| "Do not move the red cube." | Abstain and leave the scene alone |
+
+Omit `--visualize` to inspect the proposed actions first. The model can misunderstand a request. Unrecognized plans and failed checks stop execution. [Planner and simulation details](examples/action_graph/README.md#how-the-planner-works)
+
+Add `--graspgen` to a wrist-scene command to have [GraspGen-X propose Robotiq 2F-85 grasps](examples/action_graph/README.md#graspgen-x) from masked depth. Run `docker exec vla_scenegraph_env bash /workspace/examples/action_graph/setup_graspgen.sh` once per container. For basket sorting, include both `--baskets` and `--scene-graph`. MuJoCo rehearses the deposits before the viewer opens.
+
+For a [timed hold](examples/action_graph/README.md#timed-holds), change the duration to `1 minute` or `10 minutes`. The timer starts after the lift succeeds. The robot keeps its grip when the timer expires.
+
+### Sort objects into three baskets
+
+The UR5e can sort into open red, yellow and green baskets on a separate table beside its base. This example starts a repeatable scene with a red cube, a small blue tissue box and, when HomebrewedDB is mounted, the green rabbit.
+
+```bash
+docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/action_graph/run.py --baskets \
+  --goal "Put all non living objects in the yellow basket" --visualize
+```
+
+Try “Place the red cube in the red basket” or “Put the tissue box in the green bucket”. To use your own detected objects instead of the example inventory, add `--scene-graph /workspace/outputs/seed1_graph/frame_0000_scene_graph.json`. [Sorting assumptions, limits and viewer commands](examples/action_graph/README.md#basket-sorting)
+
+### Train and test the learned controller
+
+The default `--visualize` run uses inverse kinematics (IK). Add `--collect-demo` to record a verified trajectory for [SmolVLA training and evaluation](examples/action_graph/README.md#smolvla-training-and-evaluation). The experimental policy takes the wrist RGB image, measured arm and finger joints, and the current graph subgoal. It predicts 10 steps of seven controls each. MuJoCo checks the result before advancing to another subgoal. Training requires UR5e demonstrations.
+
+A requested effect can be clear even when the controller cannot execute it. On seed 1, “push the green rabbit to the upper left corner” requires motion along both axes. “Place the green rabbit on the red cube” exceeds the top-down gripper opening in both directions. The reverse request, [placing the red cube on the rabbit](examples/action_graph/README.md#stack-one-object-on-another), works with the rabbit’s simulated box collider. Inspect `desired_effects` and `reason` in the saved plan when execution stops.
+
+### Remove an object from the table
+
+To push a large object over the edge with the closed gripper, try this seed-1 example.
+
+```bash
+docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/action_graph/run.py \
+  --scene-graph /workspace/outputs/seed1_graph/frame_0000_scene_graph.json \
+  --goal "find where is hippo and push it out of the table" \
+  --visualize
+```
+
+In the tested run Qwen matched “hippo” to `object_00`. The simulator tested possible pushes on copies of the scene and selected the left edge. The live graph changed from `on table` to `on floor`. See [off-table removal](examples/action_graph/README.md#off-table-removal) for how the controller checks the result.
+
+Run this command to watch the robot lift the cube, carry it past the near edge, and release it over the simulated floor.
+
+```bash
+docker exec -it vla_scenegraph_env /root/miniconda3/bin/python \
+  /workspace/examples/action_graph/run.py \
+  --scene-graph /workspace/outputs/seed1_graph/frame_0000_scene_graph.json \
+  --planner qwen2.5 --goal "Put the red cube out of the table" \
+  --visualize
+```
+
+This example selects the original planner. On seed 1, Qwen3 disagreed with its own check about whether “out of the table” meant sliding or carrying, so it stopped. The live graph shows the cube going from `on table` to `held_by gripper` to `on floor`. The [removal checks](examples/action_graph/README.md#off-table-removal) use MuJoCo contacts and bounds.
+
+### Inspect a run
+
+The same `--visualize` flag works for explicit world coordinates. It shows the robot overview, wrist RGB feed and live graph derived from MuJoCo poses and contacts. Look in the printed plan directory for `action_graph.json`, `simulation/action_visualization.mp4`, `simulation/action_result.json` and the per-step checkpoints. See the [primitive runner](examples/action_primitives/README.md) for the separate interactive 3D viewer.
 
 ## Run the ManiSkill example
 

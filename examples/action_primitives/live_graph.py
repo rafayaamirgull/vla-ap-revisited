@@ -34,8 +34,8 @@ def _geom_aabb(model: mujoco.MjModel, data: mujoco.MjData,
     return center - half, center + half
 
 
-def _body_aabb(model: mujoco.MjModel, data: mujoco.MjData,
-               body_id: int, size_m: list[float] | None) -> tuple[np.ndarray, np.ndarray]:
+def body_aabb(model: mujoco.MjModel, data: mujoco.MjData,
+              body_id: int, size_m: list[float] | None = None) -> tuple[np.ndarray, np.ndarray]:
     boxes = []
     for geom_id in np.flatnonzero(model.geom_bodyid == body_id):
         geom_id = int(geom_id)
@@ -74,7 +74,9 @@ class LiveSceneGraph:
         self.model = model
         self.scene_objects = list(scene_objects)
         self.focus_id = focus_id
+        self.requested_names = {}
         self.table_geom_id = model.geom("table").id
+        self.floor_geom_id = model.geom("floor").id
         self.gripper_site_id = model.site("gripper/pinch").id
         self.object_body_ids = {item["name"]: model.body(item["name"]).id
                                 for item in scene_objects}
@@ -82,6 +84,7 @@ class LiveSceneGraph:
             geom_id: (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom_id) or "")
             for geom_id in range(model.ngeom)
         }
+        self.baskets = {name: i for i, name in self.geom_names.items() if name.endswith("_basket")}
         self.drawer_joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT,
                                                   "drawer_slide")
         self.drawer_handle_geom_id = mujoco.mj_name2id(
@@ -145,9 +148,19 @@ class LiveSceneGraph:
                       "centroid_world_m": gripper.tolist()})
         contacts: dict[int, set[str]] = {}
         table_touch: set[int] = set()
+        floor_touch: set[int] = set()
         handle_sides: set[str] = set()
+        supports = set()
+        object_ids = set(self.object_body_ids.values())
         for contact in data.contact[:data.ncon]:
             first, second = int(contact.geom1), int(contact.geom2)
+            # The normal points from the first geom toward the second.
+            lower, upper = map(int, model.geom_bodyid[[first, second]])
+            if contact.frame[2] < 0:
+                lower, upper = upper, lower
+            if (lower in object_ids and upper in object_ids and abs(contact.frame[2]) > 0.9
+                    and data.xipos[upper, 2] > contact.pos[2] > data.xipos[lower, 2]):
+                supports.add((upper, lower))
             for pad_geom, other_geom in ((first, second), (second, first)):
                 side = ("left" if self.geom_names[pad_geom].startswith("gripper/left_pad")
                         else "right" if self.geom_names[pad_geom].startswith(
@@ -161,13 +174,31 @@ class LiveSceneGraph:
                 table_touch.add(int(model.geom_bodyid[second]))
             elif second == self.table_geom_id:
                 table_touch.add(int(model.geom_bodyid[first]))
+            if first == self.floor_geom_id:
+                floor_touch.add(int(model.geom_bodyid[second]))
+            elif second == self.floor_geom_id:
+                floor_touch.add(int(model.geom_bodyid[first]))
 
         edges: list[dict[str, Any]] = []
+        for name, bottom in self.baskets.items():
+            wall_x = model.geom(name + "_x1").id
+            wall_y = model.geom(name + "_y1").id
+            half = model.geom_size[bottom, :2] - 2 * np.array(
+                [model.geom_size[wall_x, 0], model.geom_size[wall_y, 1]])
+            center = data.geom_xpos[bottom]
+            lo = [*(center[:2] - half), center[2] + model.geom_size[bottom, 2]]
+            hi = [*(center[:2] + half), data.geom_xpos[wall_x, 2] + model.geom_size[wall_x, 2]]
+            nodes.append({"id": name, "label": name.replace("_", " "), "type": "basket",
+                          "world_aabb_m": {"min": lo, "max": hi},
+                          "centroid_world_m": np.mean([lo, hi], axis=0).tolist()})
+        baskets = [n for n in nodes if n["type"] == "basket"]
+        if floor_touch.intersection(self.object_body_ids.values()):
+            nodes.append({"id": "floor", "type": "support_surface", "label": "floor"})
         object_nodes = []
         for item in self.scene_objects:
             name = item["name"]
             body_id = self.object_body_ids[name]
-            lower, upper = _body_aabb(model, data, body_id, item.get("size_m"))
+            lower, upper = body_aabb(model, data, body_id, item.get("size_m"))
             node_id, label = self._labels[name]
             sides = contacts.get(body_id, set())
             node = {
@@ -177,19 +208,38 @@ class LiveSceneGraph:
                 "centroid_world_m": ((lower + upper) / 2).tolist(),
                 "world_aabb_m": _aabb_dict(lower, upper),
                 "table_contact": body_id in table_touch,
+                "floor_contact": body_id in floor_touch,
                 "gripper_pad_contacts": sorted(sides),
             }
             nodes.append(node)
             object_nodes.append(node)
+            for basket in baskets:
+                box = basket["world_aabb_m"]
+                bottom = self.baskets[basket["id"]]
+                if (not sides and np.all(lower >= np.array(box["min"]) - .001)
+                        and np.all(upper <= np.array(box["max"]) + .001)
+                        and any(bottom in c.geom and body_id in model.geom_bodyid[c.geom]
+                                for c in data.contact[:data.ncon])):
+                    edges.append({"source": node_id, "target": basket["id"], "relation": "inside",
+                                  "evidence": "interior bounds and basket bottom contact"})
             if body_id in table_touch:
                 edges.append({"source": node_id, "target": "table", "relation": "on",
                               "evidence": "MuJoCo table contact"})
+            if body_id in floor_touch:
+                edges.append({"source": node_id, "target": "floor", "relation": "on",
+                              "evidence": "MuJoCo floor contact"})
             if sides == {"left", "right"}:
                 edges.append({"source": node_id, "target": "gripper",
                               "relation": "held_by", "evidence": "both finger-pad contacts"})
             elif sides:
                 edges.append({"source": node_id, "target": "gripper",
                               "relation": "touching", "evidence": "one finger-pad contact"})
+
+        for upper, lower in sorted(supports):
+            if upper not in table_touch and not contacts.get(upper):
+                edges.append({"source": self._labels[model.body(upper).name][0],
+                              "target": self._labels[model.body(lower).name][0],
+                              "relation": "on", "evidence": "MuJoCo vertical object contact"})
 
         for index, a in enumerate(object_nodes):
             a_xyz = np.asarray(a["centroid_world_m"])
@@ -204,7 +254,8 @@ class LiveSceneGraph:
                     source, target = (b, a) if dy > 0 else (a, b)
                     edges.append({"source": source["id"], "target": target["id"],
                                   "relation": "in_front_of", "evidence": "world Y centers"})
-                if np.linalg.norm(b_xyz - a_xyz) < 0.20:
+                pair = (self.object_body_ids[a["simulator_body"]], self.object_body_ids[b["simulator_body"]])
+                if pair not in supports and pair[::-1] not in supports and np.linalg.norm(b_xyz - a_xyz) < 0.20:
                     edges.append({"source": a["id"], "target": b["id"],
                                   "relation": "next_to", "evidence": "3D center distance < 0.20 m"})
 
@@ -241,6 +292,7 @@ class LiveSceneGraph:
             "schema_version": 1, "source": "simulator_state_oracle",
             "coordinate_frame": "MuJoCo world, meters",
             "simulation_time_s": float(data.time), "focus_id": focus,
+            "focus_description": self.requested_names.get(focus),
             "nodes": nodes, "edges": edges, "drawer": drawer,
         }
 
@@ -273,20 +325,31 @@ def render_panel(graph: dict, width: int = 640, height: int = 480) -> np.ndarray
     table_bounds = table["world_aabb_m"]
     xmin, ymin = table_bounds["min"][:2]
     xmax, ymax = table_bounds["max"][:2]
+    baskets = [n for n in graph["nodes"] if n["type"] == "basket"]
+    if baskets:
+        ymin = min(b["world_aabb_m"]["min"][1] for b in baskets) - .035
     plot_left, plot_right = 35, split - 20
     plot_top, plot_bottom = 93, height - 56
-    ratio = min((plot_right - plot_left) / (xmax - xmin),
-                (plot_bottom - plot_top) / (ymax - ymin))
+    # Keep objects visible on the map even when they fall beyond an edge.
+    points = [n["centroid_world_m"] for n in graph["nodes"] if n["type"] == "object"]
+    x_span = max([xmax - xmin] + [abs(2 * p[0] - xmin - xmax) for p in points])
+    y_span = max([ymax - ymin] + [abs(2 * p[1] - ymin - ymax) for p in points])
+    ratio = min((plot_right - plot_left) / x_span, (plot_bottom - plot_top) / y_span)
     map_width, map_height = (xmax - xmin) * ratio, (ymax - ymin) * ratio
     x0 = int((plot_left + plot_right - map_width) / 2)
     y0 = int((plot_top + plot_bottom - map_height) / 2)
     x1, y1 = int(x0 + map_width), int(y0 + map_height)
-    cv2.rectangle(image, (x0, y0), (x1, y1), (235, 223, 206), -1)
-    cv2.rectangle(image, (x0, y0), (x1, y1), (172, 145, 116), 1)
+    cv2.rectangle(image, (x0, y0), (x1, y1 - int((table_bounds["min"][1] - ymin) * ratio)), (235, 223, 206), -1)
+    cv2.rectangle(image, (x0, y0), (x1, y1 - int((table_bounds["min"][1] - ymin) * ratio)), (172, 145, 116), 1)
 
     def xy(position: list[float]) -> tuple[int, int]:
         return (int(x0 + (position[0] - xmin) * ratio),
                 int(y1 - (position[1] - ymin) * ratio))
+
+    for basket in baskets:
+        bounds = basket["world_aabb_m"]
+        color = {"red": (211,55,49), "yellow": (235,184,30), "green": (24,153,75)}
+        cv2.rectangle(image, xy(bounds["min"]), xy(bounds["max"]), color[basket["id"].split("_")[0]], 3)
 
     nodes_by_id = {node["id"]: node for node in graph["nodes"]}
     object_nodes = [node for node in graph["nodes"] if node["type"] == "object"]
@@ -323,6 +386,10 @@ def render_panel(graph: dict, width: int = 640, height: int = 480) -> np.ndarray
                    (255, 255, 255), 1, cv2.LINE_AA)
         label = node["id"]
         x_text = min(point[0] + 11, split - 88)
+        stacked = any(e["source"] == label and e["relation"] == "on"
+                      and e["target"] not in ("table", "floor") for e in graph["edges"])
+        if stacked:
+            point = (point[0], point[1] - 32)
         text(label, x_text, point[1] - 4, 0.36)
         text(f"z {node['centroid_world_m'][2]:.2f}", x_text, point[1] + 10,
              0.32, (89, 99, 110))
@@ -348,9 +415,14 @@ def render_panel(graph: dict, width: int = 640, height: int = 480) -> np.ndarray
     focus_node = nodes_by_id.get(focus_id)
     line_y = 111
     if focus_node is not None:
-        text(f"{focus_id}: {focus_node['label'][:20]}", sidebar_x, line_y,
+        label = focus_node["label"]
+        requested = graph.get("focus_description") or label
+        text(f"{focus_id}: {requested[:16]}", sidebar_x, line_y,
              0.39, (37, 50, 66))
         line_y += 22
+        if requested != label:
+            text(f"Graph label: {label[:15]}", sidebar_x, line_y, 0.37, (89, 99, 110))
+            line_y += 20
         focus_edges = [edge for edge in graph["edges"]
                        if edge["source"] == focus_id or edge["target"] == focus_id]
         if not focus_edges:
@@ -362,6 +434,8 @@ def render_panel(graph: dict, width: int = 640, height: int = 480) -> np.ndarray
                 relation = edge["relation"]
                 if edge["target"] == focus_id and relation == "left_of":
                     relation = "right_of"
+                elif edge["target"] == focus_id and relation == "on":
+                    relation = "supports"
                 elif edge["target"] == focus_id and relation == "in_front_of":
                     relation = "behind"
                 text(f"{relation} {other}"[:27], sidebar_x, line_y, 0.37,

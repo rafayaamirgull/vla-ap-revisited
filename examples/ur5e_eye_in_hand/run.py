@@ -98,6 +98,10 @@ def _place_objects(spec: mujoco.MjSpec, hb_root: Path, seed: int, count: int | N
     else:
         raise RuntimeError("Could not fit the selected HomebrewedDB objects on the table")
 
+    return add_assets(spec, hb_root, placements)
+
+
+def add_assets(spec, hb_root, placements):
     objects = []
     for object_id, x, y, yaw in placements:
         asset = prepare_object(hb_root, object_id, HB_CACHE)
@@ -158,9 +162,26 @@ def add_drawer(spec: mujoco.MjSpec) -> None:
                   size=[0.003, 0.003, 0.003], rgba=[0.1, 0.5, 0.8, 1])
 
 
+def add_baskets(world):
+    def box(name, pos, size, rgba):
+        world.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX, pos=pos, size=size, rgba=rgba)
+
+    box("sorting_table", [-.39, .005, .185], [.268, .15, .025], [.46,.33,.23,1])
+    for i, (x, y) in enumerate(((-.62,-.05),(-.62,.12),(-.16,-.05),(-.16,.12))):
+        box(f"leg_{i}", [x,y,.08], [.016,.016,.08], [.23,.25,.27,1])
+    for x, color, rgba in [(-.56,"red",[.85,.035,.035,1]), (-.39,"yellow",[1,.68,.015,1]),
+                            (-.22,"green",[.03,.62,.18,1])]:
+        name = color + "_basket"
+        box(name, [x,.005,.215], [.08,.137,.005], rgba)
+        for side in (-1, 1):
+            box(f"{name}_x{side}", [x+side*.076,.005,.27], [.004,.137,.05], rgba)
+            box(f"{name}_y{side}", [x,.005+side*.133,.27], [.072,.004,.05], rgba)
+
+
 def build_scene(hb_root: Path | None = None, seed: int | None = None,
                 hb_count: int | None = None, include_large: bool = False,
-                with_drawer: bool = False, cube_only: bool = False) -> SceneBuild:
+                with_drawer: bool = False, cube_only: bool = False,
+                baskets: bool = False, sorting: bool = False) -> SceneBuild:
     hb_root = None if cube_only else resolve_hb_root(hb_root)
     spec = mujoco.MjSpec.from_file(str(ROBOT_XML))
     spec.modelname = "UR5e 2F-85 side-camera tabletop"
@@ -255,7 +276,20 @@ def build_scene(hb_root: Path | None = None, seed: int | None = None,
                   size=[0.025, 0.025, 0.025], rgba=[0.9, 0.08, 0.06, 1.0])
     objects = [{"name": "red_cube", "dataset": "primitive", "object_id": None,
                 "size_m": [0.05, 0.05, 0.05]}]
-    if hb_root is not None:
+    if baskets or sorting:
+        add_baskets(world)
+    if sorting:
+        tissue = world.add_body(name="tissue_box", pos=[-.12,.43,.28])
+        tissue.add_freejoint()
+        tissue.add_geom(name="tissue_body", type=mujoco.mjtGeom.mjGEOM_BOX,
+                        size=[.031,.035,.024], density=350, rgba=[.12,.54,.91,1])
+        tissue.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0,0,.033], size=[.018,.003,.009],
+                        rgba=[1,1,1,1], contype=0, conaffinity=0, mass=0)
+        objects.append({"name":"tissue_box","dataset":"primitive","object_id":None,
+                        "size_m":[.062,.07,.048]})
+        if hb_root is not None:
+            objects.extend(add_assets(spec,hb_root,[(8,.09,.60,0)]))
+    elif hb_root is not None:
         if seed is None:
             seed = random.SystemRandom().randrange(2**32)
         objects.extend(_place_objects(spec, hb_root, seed, hb_count, include_large,
@@ -332,6 +366,7 @@ def camera_metadata(model: mujoco.MjModel, data: mujoco.MjData, frame: int,
         "gripper_pinch_world_position_m": data.site_xpos[model.site(GRIPPER_PINCH_SITE_NAME).id].tolist(),
         "scene_seed": scene.seed,
         "with_drawer": scene.with_drawer,
+        "with_baskets": mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "sorting_table") >= 0,
         "scene_generation": {
             "requested_hb_count": scene.requested_hb_count,
             "include_large": scene.include_large,
@@ -387,6 +422,7 @@ def main() -> None:
     parser.add_argument("--include-large", action="store_true", help="allow all 33 models, including large ones")
     parser.add_argument("--cube-only", action="store_true",
                         help="disable HomebrewedDB placement for a repeatable cube control fixture")
+    parser.add_argument("--baskets", action="store_true", help="add the three-basket side table")
     parser.add_argument("--with-drawer", action="store_true",
                         help="add an articulated drawer with a top-graspable pull handle")
     parser.add_argument("--rest-pose", choices=REST_POSES, default=DEFAULT_REST_POSE,
@@ -417,7 +453,7 @@ def main() -> None:
         print(f"Publishing RGB-D on {args.publish}", flush=True)
 
     scene = build_scene(args.hb_root, args.seed, args.hb_count, args.include_large,
-                        with_drawer=args.with_drawer, cube_only=args.cube_only)
+                        with_drawer=args.with_drawer, cube_only=args.cube_only, baskets=args.baskets)
     model = scene.model
     if scene.seed is not None:
         selected = [item["object_id"] for item in scene.objects if item["object_id"] is not None]

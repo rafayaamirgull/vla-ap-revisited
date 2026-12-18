@@ -11,7 +11,7 @@ import mujoco
 import numpy as np
 
 from live_graph import LiveSceneGraph, graph_delta
-from primitives import ActionPrimitives, HandleSpec, TargetRegion
+from primitives import ActionError, ActionPrimitives, HandleSpec, TargetRegion
 from run import build_scene, fixture_graph, initialize, replay_graph, scene_module
 from visualizer import reserve_output_dir
 
@@ -74,6 +74,51 @@ class ActionPrimitivesPhysicsTest(unittest.TestCase):
                       placed_change["added_edges"])
         self.assertIn(["object_00", "held_by", "gripper"],
                       placed_change["removed_edges"])
+
+    def test_hold_steps_physics_and_fails_on_lost_grip(self) -> None:
+        scene = build_scene(cube_only=True)
+        data = initialize(scene)
+        controller = ActionPrimitives(scene.model, data, fixture_graph(scene, data), scene.objects)
+        with self.assertRaisesRegex(ActionError, "not grasped"):
+            controller.hold("object_00", 1)
+        controller.grasp("object_00")
+        start = data.time
+        samples = []
+        controller.arm.on_step = lambda state: samples.append(state.time)
+        with self.assertRaises(ValueError):
+            controller.hold("object_00", -1)
+        self.assertEqual(data.time, start)
+        result = controller.hold("object_00", 10)
+        self.assertAlmostEqual(result.simulation_time_s - start, 10)
+        self.assertEqual(len(samples), round(10 / scene.model.opt.timestep))
+        self.assertTrue(result.evidence["two_sided_pad_contact_throughout"])
+        self.assertEqual(controller.held_node_id, "object_00")
+        data.ctrl[controller.gripper_id] = 0
+        with self.assertRaisesRegex(ActionError, "Lost grip"):
+            controller.hold("object_00", 2)
+        self.assertIsNone(controller.held_node_id)
+        self.assertLess(data.time - start, 12)
+
+    def test_removal_requires_a_grasp_and_lands_beyond_the_edge(self) -> None:
+        scene = build_scene(cube_only=True)
+        data = initialize(scene)
+        graph = fixture_graph(scene, data)
+        controller = ActionPrimitives(scene.model, data, graph, scene.objects)
+        live = LiveSceneGraph(scene.model, data, scene.objects, graph)
+        with self.assertRaisesRegex(ActionError, "not held"):
+            controller.release_off_table("object_00")
+        controller.grasp("object_00")
+        held = live.snapshot(data)
+        result = controller.release_off_table("object_00")
+        self.assertTrue(result.success)
+        self.assertIsNone(controller.held_node_id)
+        landed = live.snapshot(data)
+        delta = graph_delta(held, landed)
+        self.assertIn(["object_00", "held_by", "gripper"], delta["removed_edges"])
+        self.assertIn(["object_00", "on", "floor"], delta["added_edges"])
+        cube = next(n for n in landed["nodes"] if n["id"] == "object_00")
+        self.assertFalse(cube["table_contact"])
+        self.assertLess(cube["world_aabb_m"]["max"][1], controller.table_bounds["min"][1])
 
     def test_handle_contact_moves_drawer_joint(self) -> None:
         scene = build_scene(cube_only=True, with_drawer=True)

@@ -71,7 +71,7 @@ def fixture_graph(scene: SceneBuild, data: mujoco.MjData) -> dict:
             ]}
 
 
-def replay_graph(graph_path: Path) -> tuple[SceneBuild, mujoco.MjData, dict]:
+def replay_graph(graph_path: Path, *, baskets=False) -> tuple[SceneBuild, mujoco.MjData, dict]:
     """Recreate a frame-0 scene; reject a graph that does not match its capture."""
     graph = json.loads(graph_path.read_text(encoding="utf-8"))
     if graph.get("coordinate_frame") != "MuJoCo world, meters" or graph.get("frame") != 0:
@@ -113,7 +113,8 @@ def replay_graph(graph_path: Path) -> tuple[SceneBuild, mujoco.MjData, dict]:
                                 if not cube_only else None,
                                 hb_count=requested_count,
                                 include_large=include_large,
-                                with_drawer=with_drawer, cube_only=cube_only)
+                                with_drawer=with_drawer, cube_only=cube_only,
+                                baskets=baskets or metadata.get('with_baskets', False))
         except (FileNotFoundError, ValueError) as exc:
             if first_error is None:
                 first_error = exc
@@ -147,9 +148,46 @@ def replay_graph(graph_path: Path) -> tuple[SceneBuild, mujoco.MjData, dict]:
                      "the graph before commanding a graph node") from first_error
 
 
+def checked_region(controller, node_id, target_xy, region_half_size, simulator_graph):
+    """Check the target footprint and occupancy against the current simulation."""
+    lower, upper = controller._node_bounds(node_id)
+    footprint = upper[:2] - lower[:2]
+    target_xy = target_xy or (-0.16, 0.62)
+    half_size = (tuple(region_half_size) if region_half_size is not None
+                 else tuple(float(value) for value in
+                            np.ceil(np.maximum(0.06, footprint / 2 + 0.035) *
+                                    100 - 1e-9) / 100))
+    region = TargetRegion(tuple(target_xy), half_size,
+                          controller.table_top)
+    region.validate(controller.table_bounds)
+    if np.any(footprint > 2 * np.asarray(region.half_size_xy_m)):
+        required = tuple(np.ceil((footprint / 2 + 0.01) * 100) / 100)
+        raise ValueError(
+            f"{node_id} observed footprint is "
+            f"{footprint[0] * 100:.1f} x {footprint[1] * 100:.1f} cm; "
+            f"increase --region-half-size to at least "
+            f"{required[0]:.2f} {required[1]:.2f} m")
+    # Simulation-only clearance check; the graph may miss an occluded
+    # object, so avoid commanding a place/push into a known body.
+    region_min = np.asarray(region.center_xy_m) - region.half_size_xy_m
+    region_max = np.asarray(region.center_xy_m) + region.half_size_xy_m
+    for other in simulator_graph["nodes"]:
+        if other["type"] != "object" or other["id"] == node_id:
+            continue
+        bounds = other["world_aabb_m"]
+        other_min = np.asarray(bounds["min"][:2])
+        other_max = np.asarray(bounds["max"][:2])
+        if np.all(region_min < other_max + 0.015) and np.all(
+                region_max > other_min - 0.015):
+            raise ValueError(
+                f"Target region overlaps {other['simulator_body']} in the "
+                "replayed scene; choose a clear --target-xy")
+    return region
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--action", choices=("grasp", "grasp-place", "push",
+    parser.add_argument("--action", choices=("grasp", "grasp-place", "remove", "push",
                                              "pull", "pull-push"),
                         default="grasp-place")
     parser.add_argument("--scene-graph", type=Path,
@@ -193,6 +231,8 @@ def main() -> None:
         parser.error("--confidence must be in [0, 1]")
     if args.action == "push" and args.target_xy is None:
         parser.error("--action push requires --target-xy X Y")
+    if args.action == "remove" and (args.target_xy or args.region_half_size):
+        parser.error("--action remove selects its own drop zone")
 
     try:
         if args.scene_graph is None:
@@ -237,43 +277,12 @@ def main() -> None:
     node_id = args.node_id or "object_00"
     region = None
     try:
-        if args.action in ("grasp", "grasp-place"):
+        if args.action in ("grasp", "grasp-place", "remove"):
             controller.validate_grasp(node_id)
         if args.action in ("grasp-place", "push"):
-            lower, upper = controller._node_bounds(node_id)
-            footprint = upper[:2] - lower[:2]
-            target_xy = args.target_xy or (-0.16, 0.62)
-            half_size = (tuple(args.region_half_size) if args.region_half_size is not None
-                         else tuple(float(value) for value in
-                                    np.ceil(np.maximum(0.06, footprint / 2 + 0.035) *
-                                            100 - 1e-9) / 100))
-            region = TargetRegion(tuple(target_xy), half_size,
-                                  controller.table_top)
-            region.validate(controller.table_bounds)
-            if np.any(footprint > 2 * np.asarray(region.half_size_xy_m)):
-                required = tuple(np.ceil((footprint / 2 + 0.01) * 100) / 100)
-                raise ValueError(
-                    f"{node_id} observed footprint is "
-                    f"{footprint[0] * 100:.1f} x {footprint[1] * 100:.1f} cm; "
-                    f"increase --region-half-size to at least "
-                    f"{required[0]:.2f} {required[1]:.2f} m")
-            # Simulation-only clearance check; the graph may miss an occluded
-            # object, so avoid commanding a place/push into a known body.
             from live_graph import LiveSceneGraph
-            simulator_graph = LiveSceneGraph(model, data, scene.objects, graph).snapshot(data)
-            region_min = np.asarray(region.center_xy_m) - region.half_size_xy_m
-            region_max = np.asarray(region.center_xy_m) + region.half_size_xy_m
-            for other in simulator_graph["nodes"]:
-                if other["type"] != "object" or other["id"] == node_id:
-                    continue
-                bounds = other["world_aabb_m"]
-                other_min = np.asarray(bounds["min"][:2])
-                other_max = np.asarray(bounds["max"][:2])
-                if np.all(region_min < other_max + 0.015) and np.all(
-                        region_max > other_min - 0.015):
-                    raise ValueError(
-                        f"Target region overlaps {other['simulator_body']} in the "
-                        "replayed scene; choose a clear --target-xy")
+            snapshot = LiveSceneGraph(model, data, scene.objects, graph).snapshot(data)
+            region = checked_region(controller, node_id, args.target_xy, args.region_half_size, snapshot)
             if args.action == "push":
                 controller.plan_push(node_id, region)
     except (ActionError, ValueError) as exc:
@@ -290,11 +299,16 @@ def main() -> None:
               f"{args.output_dir}", file=sys.stderr, flush=True)
 
     if args.visualize or args.record_video or args.perception_checkpoints:
+        # View the drop from the object's side so the stand doesn't hide the landing.
+        azimuth = 150.0
+        if args.action == "remove":
+            lower, upper = controller._node_bounds(node_id)
+            azimuth = 60.0 if lower[0] + upper[0] < 0 else 120.0
         visualizer = ActionVisualizer(
             model, data, scene, graph, args.output_dir, scene_module=scene_module,
             show=args.visualize, record=args.visualize or args.record_video,
             fps=args.video_fps, playback_speed=args.playback_speed,
-            native_viewer=args.native_viewer,
+            native_viewer=args.native_viewer, overview_azimuth=azimuth,
             focus_id=args.handle_id if drawer_action else node_id)
     results = []
     error = None
@@ -332,6 +346,12 @@ def main() -> None:
                 results.append(controller.place(node_id, region).as_dict())
                 if visualizer is not None:
                     visualizer.checkpoint("after_place")
+            elif args.action == "remove":
+                if visualizer is not None:
+                    visualizer.set_phase("carry past edge + release")
+                results.append(controller.release_off_table(node_id).as_dict())
+                if visualizer is not None:
+                    visualizer.checkpoint("after_removal")
     except (ActionError, ValueError) as exc:
         error = f"{type(exc).__name__}: {exc}"
     finally:

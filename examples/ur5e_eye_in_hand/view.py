@@ -35,6 +35,7 @@ def main() -> None:
     parser.add_argument("--hb-count", type=int, choices=(2, 3), help="otherwise randomly choose 2 or 3 objects")
     parser.add_argument("--seed", type=int, help="repeatable object choice and placement")
     parser.add_argument("--include-large", action="store_true", help="allow all 33 models, including large ones")
+    parser.add_argument("--baskets", action="store_true", help="add the three-basket side table")
     parser.add_argument("--with-drawer", action="store_true", help="show the articulated drawer fixture")
     parser.add_argument("--rest-pose", choices=REST_POSES, default=DEFAULT_REST_POSE,
                         help="starting wrist view (default: oblique)")
@@ -47,7 +48,7 @@ def main() -> None:
         parser.error("use either --gripper-demo or --gripper-command")
 
     scene = build_scene(args.hb_root, args.seed, args.hb_count, args.include_large,
-                        with_drawer=args.with_drawer)
+                        with_drawer=args.with_drawer, baskets=args.baskets)
     model = scene.model
     if scene.seed is not None:
         selected = [item["object_id"] for item in scene.objects if item["object_id"] is not None]
@@ -86,6 +87,11 @@ def main() -> None:
                 viewer.cam.distance = 1.75
                 viewer.cam.azimuth = 150.0
                 viewer.cam.elevation = -25.0
+                if args.baskets:
+                    viewer.cam.lookat[:] = [-.10, .32, .28]
+                    viewer.cam.azimuth = 65
+                    viewer.cam.distance = 1.85
+                    viewer.cam.elevation = -42
         viewer.sync()
         print(f"MuJoCo viewer open ({args.camera}). Close the window or press Ctrl+C to stop.", flush=True)
         started = time.monotonic()

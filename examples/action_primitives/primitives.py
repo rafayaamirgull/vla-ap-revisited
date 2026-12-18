@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import asdict, dataclass
 from typing import Callable
@@ -275,22 +276,44 @@ class ActionPrimitives:
                                           (int(contact.geom2), int(contact.geom1))):
                 if self.model.geom_bodyid[other_geom] != body_id:
                     continue
-                name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM,
-                                         tool_geom) or ""
-                if name.startswith("gripper/"):
+                # The outer collision meshes are unnamed, but their owning
+                # bodies carry the same gripper namespace as the finger pads.
+                tool_body = self.model.geom_bodyid[tool_geom]
+                if self.model.body(tool_body).name.startswith("gripper/"):
                     return True
         return False
 
-    def grasp(self, node_id: str) -> ActionResult:
+    def grasp(self, node_id: str, *, box_geom=None, pinch_pose=None) -> ActionResult:
         if self.held_node_id is not None:
             raise ActionError(f"Already holding {self.held_node_id}")
-        self.validate_grasp(node_id)
         lower, upper = self._node_bounds(node_id)
         center = (lower + upper) / 2
+        if pinch_pose is not None:
+            center = pinch_pose[:3, 3].copy()
+            self.arm.tool_rotation = pinch_pose[:3, :3].copy()
+        elif box_geom is None:
+            self.validate_grasp(node_id)
+        else:
+            # Simulator-only top-down grasp aligned to the short horizontal edge.
+            geom = self.model.geom(box_geom)
+            axes = self.data.geom_xmat[geom.id].reshape(3, 3)
+            short = int(np.argmin(geom.size[:2]))
+            if (geom.type[0] != mujoco.mjtGeom.mjGEOM_BOX or abs(axes[2, 2]) < .995
+                    or 2 * geom.size[short] > GRIPPER_OPENING_M):
+                raise ActionError("Expected an upright box within the gripper opening")
+            axis = axes[:, short]
+            yaw = (math.atan2(axis[1], axis[0]) + math.pi/2) % math.pi - math.pi/2
+            self.arm.tool_rotation = Rotation.from_euler("z", yaw).as_matrix() @ np.array(
+                [[0.,1.,0.], [1.,0.,0.], [0.,0.,-1.]])
+            # Aim just below the top, compensating for loaded servo tracking error.
+            center = self.data.geom_xpos[geom.id] + [.003, .008, max(0., geom.size[2] - .014)]
+            upper = center + geom.size
         if center[2] < self.table_top + 0.01:
             raise ActionError("Object grasp center is below the tabletop clearance")
         approach = center.copy()
         approach[2] = max(float(upper[2] + 0.12), float(center[2] + 0.16))
+        if pinch_pose is not None:
+            approach = center - 0.16 * self.arm.tool_rotation[:, 2]
         self._gripper(0, 0.4)
         self.arm.move_linear(approach)
         self.arm.move_linear(center)
@@ -306,7 +329,7 @@ class ActionPrimitives:
         body = candidates[0]
         lift = center.copy()
         lift[2] += 0.17
-        self.arm.move_linear(lift)
+        self.arm.move_linear(lift, final_tolerance_m=.035 if box_geom or pinch_pose is not None else .025)
         mujoco.mj_forward(self.model, self.data)
         rise = float(self.data.xpos[body][2] - before[body][2])
         still_grasped = self._pad_contacts(body) == {"left", "right"}
@@ -317,13 +340,47 @@ class ActionPrimitives:
         self.held_node_id, self.held_body_id = node_id, body
         return ActionResult("grasp", node_id, True, float(self.data.time), {
             "target_center_world_m": center.tolist(),
-            "target_geometry_source": self.nodes[node_id].get("geometry_source", "unknown"),
+            "target_geometry_source": ("graspgenx" if pinch_pose is not None else
+                                       self.nodes[node_id].get("geometry_source", "unknown")),
             "simulator_contact_body": mujoco.mj_id2name(
                 self.model, mujoco.mjtObj.mjOBJ_BODY, body),
             "two_sided_pad_contact_at_close": True,
             "two_sided_pad_contact_after_lift": still_grasped,
             "measured_lift_m": rise,
             "body_source": "simulator_outcome_check_only",
+        })
+
+    def hold(self, node_id: str, duration_s: float) -> ActionResult:
+        """Maintain the grasp under physics for at least the requested simulation time."""
+        body = self.held_body_id
+        if self.held_node_id != node_id or body is None:
+            raise ActionError(f"Cannot hold {node_id}: it is not grasped")
+        if type(duration_s) not in (int, float) or not math.isfinite(duration_s) or duration_s <= 0:
+            raise ValueError("Hold duration must be positive and finite")
+        start = float(self.data.time)
+        steps = math.ceil(duration_s / self.model.opt.timestep)
+
+        def verify_grip():
+            if self._pad_contacts(body) != {"left", "right"}:
+                self.held_node_id, self.held_body_id = None, None
+                raise ActionError(f"Lost grip on {node_id} after {self.data.time - start:.3f} s")
+
+        # Leave the arm and finger actuator targets in place. mj_step updates
+        # contacts at the start of each step, so also check the final state.
+        for _ in range(steps):
+            mujoco.mj_step(self.model, self.data)
+            verify_grip()
+            if self.arm.on_step is not None:
+                self.arm.on_step(self.data)
+        mujoco.mj_forward(self.model, self.data)
+        verify_grip()
+        return ActionResult("hold", node_id, True, float(self.data.time), {
+            "requested_duration_s": duration_s,
+            "elapsed_simulation_s": float(self.data.time - start),
+            "start_simulation_time_s": start,
+            "physics_steps": steps,
+            "simulator_contact_body": self.model.body(body).name,
+            "two_sided_pad_contact_throughout": True,
         })
 
     def place(self, node_id: str, target_region: TargetRegion) -> ActionResult:
@@ -362,6 +419,49 @@ class ActionPrimitives:
             "final_body_world_m": body_position.tolist(),
             "table_contact_at_rest": table_contact,
             "body_source": "simulator_outcome_check_only",
+        })
+
+    def release_off_table(self, node_id: str) -> ActionResult:
+        """Carry a held object past the near edge and drop it onto the simulated floor."""
+        from live_graph import body_aabb
+
+        body = self.held_body_id
+        if self.held_node_id != node_id or body is None:
+            raise ActionError(f"Cannot release {node_id}: it is not held")
+        lower, upper = self._node_bounds(node_id)
+        edge = self.table_bounds["min"][1]
+        stand = self.model.geom("robot_stand").id
+        stand_x = self.data.geom_xpos[stand, 0]
+        # Keep the gripper and its wrist mount away from the robot base.
+        stand_half_width = self.model.geom_size[stand, 0]
+        clearance = stand_half_width + max(0.20, (upper[0] - lower[0]) / 2 + 0.05)
+        offset = (lower[0] + upper[0]) / 2 - stand_x
+        x = stand_x + math.copysign(max(abs(offset), clearance), offset)
+        y = edge - (upper[1] - lower[1]) / 2 - 0.08
+        z = max(self.arm.pose()[0][2], self.table_top + 0.20)
+        self.arm.preview_linear([x, y, z])
+        self.arm.move_linear([x, y, z])
+        mujoco.mj_forward(self.model, self.data)
+        lo, hi = body_aabb(self.model, self.data, body)
+        if self._pad_contacts(body) != {"left", "right"} or hi[1] >= edge:
+            raise ActionError("Object must be held clear of the table before release")
+        if lo[0] <= stand_x + stand_half_width and hi[0] >= stand_x - stand_half_width:
+            raise ActionError("Drop zone intersects the robot stand")
+        for other in self.object_body_ids - {body}:
+            other_lo, other_hi = body_aabb(self.model, self.data, other)
+            if np.all(lo[:2] < other_hi[:2] + 0.015) and np.all(hi[:2] > other_lo[:2] - 0.015):
+                raise ActionError("Another object occupies the drop zone")
+        self._gripper(0, 1.3)
+        self.held_node_id, self.held_body_id = None, None
+        _, final_hi = body_aabb(self.model, self.data, body)
+        if (final_hi[1] >= edge or self._pad_contacts(body) or
+                self._touching_geom(body, self.model.geom("table").id) or
+                not self._touching_geom(body, self.model.geom("floor").id)):
+            raise ActionError(f"{node_id} did not land on the floor beyond the table")
+        return ActionResult("release_off_table", node_id, True, float(self.data.time), {
+            "release_target_world_m": [x, y, z],
+            "final_body_world_m": self.data.xpos[body].tolist(),
+            "floor_contact": True, "table_contact": False,
         })
 
     def plan_push(self, node_id: str, target_region: TargetRegion) -> PushPlan:
@@ -415,6 +515,104 @@ class ActionPrimitives:
         return PushPlan(footprint, target_xy, direction, axis, desired_distance,
                         approach, end, ordered[0])
 
+    def _push_stroke(self, body: int, end: np.ndarray, direction: np.ndarray) -> bool:
+        """Advance the closed gripper, observe contact, then retreat and settle."""
+        contact_seen = False
+        previous_callback = self.arm.on_step
+
+        def observe_contact(data: mujoco.MjData) -> None:
+            nonlocal contact_seen
+            if previous_callback is not None:
+                previous_callback(data)
+            contact_seen |= self._tool_touching_body(body)
+
+        self.arm.on_step = observe_contact
+        try:
+            # The object can block the tool short of its free-space endpoint.
+            # Object motion and contact determine success after retreat.
+            self.arm.move_linear(end, speed_m_s=0.09, final_tolerance_m=0.20)
+        finally:
+            self.arm.on_step = previous_callback
+        retreat = self.arm.pose()[0].copy()
+        retreat[:2] -= direction * 0.20
+        self.arm.move_linear(retreat, final_tolerance_m=0.05)
+        self.arm.move_linear(retreat + [0, 0, 0.15], final_tolerance_m=0.05)
+        self.arm.step_for(0.5)
+        mujoco.mj_forward(self.model, self.data)
+        return contact_seen
+
+    def plan_edge_push(self, node_id: str, body_name: str) -> tuple[int, int]:
+        """Test the nearest edges on copies of this scene before moving the arm."""
+        from live_graph import body_aabb
+
+        if self.held_node_id is not None:
+            raise ActionError("Release the held object before pushing")
+        self._node_bounds(node_id)
+        body = self.model.body(body_name).id
+        if body not in self.object_body_ids or not self._touching_geom(body, self.model.geom("table").id):
+            raise ActionError(f"{node_id} must be supported by the table")
+        lo, hi = body_aabb(self.model, self.data, body)
+        center = (lo + hi) / 2
+        choices = sorted((abs(self.table_bounds[side][axis] - center[axis]), axis, sign)
+                         for axis in (0, 1) for side, sign in (("min", -1), ("max", 1)))
+        for _, axis, sign in choices:
+            trial = copy.copy(self)
+            trial.data = copy.copy(self.data)
+            trial.arm = ArmIK(self.model, trial.data)
+            trial.arm.tool_rotation = self.arm.tool_rotation.copy()
+            try:
+                trial.push_off_table(node_id, body_name, axis, sign)
+            except ActionError:
+                continue
+            return axis, sign
+        raise ActionError(f"No reachable edge push cleared the table without disturbing other objects for {node_id}")
+
+    def push_off_table(self, node_id: str, body_name: str, axis: int, sign: int) -> ActionResult:
+        """Slide the associated body over an edge and verify its floor landing."""
+        from live_graph import body_aabb
+
+        body = self.model.body(body_name).id
+        if self.held_node_id is not None or not self._touching_geom(body, self.model.geom("table").id):
+            raise ActionError("An edge push needs an empty gripper and a supported object")
+        lo, hi = body_aabb(self.model, self.data, body)
+        center = (lo + hi) / 2
+        half = (hi[axis] - lo[axis]) / 2
+        direction = np.zeros(2)
+        direction[axis] = sign
+        edge = self.table_bounds["min" if sign < 0 else "max"][axis]
+        start = center.copy()
+        start[axis] -= sign * (half + 0.095)
+        start[2] = self.table_top + np.clip((hi[2] - lo[2]) / 2, 0.05, 0.09)
+        if not self.table_bounds["min"][axis] < start[axis] < self.table_bounds["max"][axis]:
+            raise ActionError("No space behind the object for the push")
+        end = start.copy()
+        # The back face trails the center by half the footprint. Let gravity
+        # tip the object once its center passes the edge.
+        end[axis] = edge + sign * (0.03 - half)
+        self.arm.solve(end)
+        others = {b: self.data.xpos[b].copy() for b in self.object_body_ids if b != body}
+        self._gripper(255, 1.0)
+        self.arm.move_linear([*start[:2], self.table_top + 0.26])
+        self.arm.move_linear(start)
+        contact = self._push_stroke(body, end, direction)
+        lower, upper = body_aabb(self.model, self.data, body)
+        cleared = upper[axis] < edge if sign < 0 else lower[axis] > edge
+        if (not contact or not cleared or self._tool_touching_body(body) or
+                self._touching_geom(body, self.model.geom("table").id) or
+                not self._touching_geom(body, self.model.geom("floor").id)):
+            raise ActionError(f"{node_id} did not land clear of the selected edge")
+        drift = max((np.linalg.norm(self.data.xpos[b] - p) for b, p in others.items()), default=0.0)
+        if drift > 0.01:
+            raise ActionError("Edge push displaced a different object by over 1 cm")
+        return ActionResult("push_off_table", node_id, True, float(self.data.time), {
+            "simulator_contact_body": body_name,
+            "push_axis_world": ("+" if sign > 0 else "-") + "XY"[axis],
+            "tool_contact_during_push": contact,
+            "final_body_world_m": self.data.xpos[body].tolist(),
+            "max_other_displacement_m": float(drift),
+            "floor_contact": True, "table_contact": False,
+        })
+
     def push(self, node_id: str, target_region: TargetRegion) -> ActionResult:
         """Slide a tabletop object with the closed gripper along the table."""
         plan = self.plan_push(node_id, target_region)
@@ -429,28 +627,7 @@ class ActionPrimitives:
                   for candidate in self.object_body_ids}
         self._gripper(255, 1.0)
         self.arm.move_linear(plan.approach)
-        contact_seen = False
-        previous_callback = self.arm.on_step
-
-        def observe_contact(data: mujoco.MjData) -> None:
-            nonlocal contact_seen
-            if previous_callback is not None:
-                previous_callback(data)
-            contact_seen |= self._tool_touching_body(body)
-
-        self.arm.on_step = observe_contact
-        try:
-            # The object can block the tool short of its free-space endpoint.
-            # Object motion and contact determine success after retreat.
-            self.arm.move_linear(plan.end, speed_m_s=0.09, final_tolerance_m=0.20)
-        finally:
-            self.arm.on_step = previous_callback
-        retreat = self.arm.pose()[0].copy()
-        retreat[:2] -= direction * 0.20
-        self.arm.move_linear(retreat, final_tolerance_m=0.05)
-        self.arm.move_linear(retreat + [0, 0, 0.15], final_tolerance_m=0.05)
-        self.arm.step_for(0.5)
-        mujoco.mj_forward(self.model, self.data)
+        contact_seen = self._push_stroke(body, plan.end, direction)
         final_position = self.data.xpos[body].copy()
         displacement = final_position[:2] - before[body][:2]
         progress = float(displacement @ direction)

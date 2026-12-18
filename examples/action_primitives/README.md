@@ -1,7 +1,7 @@
 # Phase 2, part 1: UR5e action primitives
 
-This example implements `grasp(node_id)`, `place(node_id, target_region)`,
-`push(node_id, target_region)`, `pull(handle_id)`, and drawer closure in the
+This example implements `grasp(node_id)`, `hold(node_id, duration_s)`, `place(node_id, target_region)`,
+`release_off_table(node_id)`, `push(node_id, target_region)`, `pull(handle_id)`, and drawer closure in the
 MuJoCo tabletop scene. The arm uses damped least-squares
 Jacobian IK at the gripper pinch site, short Cartesian waypoints, and the UR5e's
 existing joint-position actuators. The 2F-85 gripper closes through its modeled
@@ -21,7 +21,8 @@ docker exec vla_scenegraph_env /root/miniconda3/bin/python \
   --output-dir /workspace/outputs/action_primitives/cube_demo
 ```
 
-Use `--action grasp` to stop after lifting the cube. The place target is a
+Use `--action grasp` to stop after lifting the cube. For a sustained grip, use
+the [timed hold example](../action_graph/README.md#timed-holds). The place target is a
 rectangle on the table, specified by `--target-xy X Y` and
 `--region-half-size HALF_X HALF_Y` in **MuJoCo world meters**. When omitted,
 the region starts at 6 cm half-size and grows to fit the selected object's
@@ -29,6 +30,15 @@ observed footprint with clearance. It must remain inside the table bounds.
 For a random scene, choose a free `--target-xy`; the runner checks the replayed
 simulator bodies and rejects a target region that overlaps another object
 before moving the robot.
+
+Use `--action remove --visualize` without target coordinates to grasp the
+object and release it beyond the near edge. The simulator checks that the
+object lands on the floor clear of the table and gripper. See the
+[natural-language version](../action_graph/README.md#off-table-removal).
+
+For a [push over the edge](../action_graph/README.md#off-table-removal), use the
+action graph runner. It previews `push_off_table` in a copy of the simulation
+and verifies the landing without a grasp.
 
 For a tabletop push, provide a destination center. The closed gripper moves
 along one world X or Y axis, physically contacts the object, then retreats:

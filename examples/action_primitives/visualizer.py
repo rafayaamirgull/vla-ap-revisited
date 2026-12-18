@@ -69,7 +69,7 @@ class ActionVisualizer:
                  source_graph: dict, output_dir: Path, scene_module: Any,
                  show: bool = False, record: bool = True, fps: float = 10.0,
                  playback_speed: float = 1.0, native_viewer: bool = False,
-                 focus_id: str | None = None) -> None:
+                 focus_id: str | None = None, overview_azimuth: float = 150.0) -> None:
         if fps <= 0 or playback_speed <= 0:
             raise ValueError("Video FPS and playback speed must be positive")
         self.model, self.data, self.scene = model, data, scene
@@ -89,7 +89,7 @@ class ActionVisualizer:
         self.overview.type = mujoco.mjtCamera.mjCAMERA_FREE
         self.overview.lookat[:] = [0.0, 0.34, 0.32]
         self.overview.distance = 1.75
-        self.overview.azimuth = 150.0
+        self.overview.azimuth = overview_azimuth
         self.overview.elevation = -25.0
         self.fps = float(fps)
         self.playback_speed = float(playback_speed)
@@ -97,6 +97,7 @@ class ActionVisualizer:
         self.start_wall_time = time.monotonic()
         self.next_frame_time = self.start_sim_time
         self.phase = "ready"
+        self.phase_end_s = None
         self.show = bool(show)
         self.viewer = None
         self._last_frame_bgr: np.ndarray | None = None
@@ -133,8 +134,14 @@ class ActionVisualizer:
                 self.viewer.cam.elevation = self.overview.elevation
             self.viewer.sync()
 
-    def set_phase(self, phase: str) -> None:
+    def set_phase(self, phase: str, *, duration_s: float | None = None) -> None:
         self.phase = phase
+        self.phase_end_s = None
+        if duration_s is not None:
+            self.phase_end_s = self.data.time + duration_s
+            # Do not let rendering delays during approach shorten a live hold.
+            self.start_sim_time = float(self.data.time)
+            self.start_wall_time = time.monotonic()
 
     def _frame(self, data: mujoco.MjData) -> tuple[np.ndarray, dict]:
         mujoco.mj_forward(self.model, data)
@@ -155,7 +162,10 @@ class ActionVisualizer:
                     0.68, (246, 248, 250), 2, cv2.LINE_AA)
         cv2.putText(header, "RealSense wrist RGB", (VIEW_WIDTH + 18, 29),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.68, (246, 248, 250), 2, cv2.LINE_AA)
-        cv2.putText(header, f"{self.phase}  |  t={data.time:.2f}s",
+        phase = self.phase
+        if self.phase_end_s is not None:
+            phase += f"  |  {max(0, self.phase_end_s - data.time):.1f}s left"
+        cv2.putText(header, f"{phase}  |  t={data.time:.2f}s",
                     (2 * VIEW_WIDTH + 18, 29), cv2.FONT_HERSHEY_SIMPLEX,
                     0.62, (246, 248, 250), 2, cv2.LINE_AA)
         return cv2.cvtColor(np.concatenate((header, body), axis=0),
